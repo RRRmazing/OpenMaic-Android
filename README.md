@@ -1,31 +1,32 @@
 # OpenMAIC Android
 
-基于 Kotlin、Jetpack Compose 和 ViewModel / Repository 的 Android 学习客户端，配合工作区内的 OpenMAIC 后端使用。
+Kotlin 和 Jetpack Compose 实现的 OpenMAIC 学习客户端，采用 ViewModel、Repository 和 OkHttp。Android 工程位于本目录，配套后端使用同级的 [OpenMaic](../OpenMaic/README-zh.md) 上游源码。
 
-- [功能盘点与六期移植计划](docs/OPENMAIC_ANDROID_ROADMAP.md)
-- [第 1–3 期验收指引和复核记录](docs/ANDROID_VERIFICATION.md)
-- [Android 开发交接与第 4–6 期入口](docs/ANDROID_HANDOFF.md)
+## 最新实现
+
+当前已完成六期计划的第 1–3 期，共 25 点，主流程于 2026-12-03 通过模拟器复核。
+
+- 服务连接与课程库。支持服务地址和访问码、每次最多五份资料上传、主题生成、互动选项、大纲标题确认、进度查看、暂停重试和重启恢复，以及课程打开、重命名和删除。
+- 课堂与测验。提供随包离线入门课、幻灯片、自包含 HTML 互动、讲解音频、字幕、语速、静音、目录、横屏双栏和沉浸模式。支持单选、多选、简答、本机答卷与成绩、结课和复习。
+- 多智能体与随堂工具。支持流式问答、圆桌讨论、点名建议、回复取消、白板图文与代码更新、笔记、讨论记录、系统语音输入及朗读、深色模式。
+- 审查修复覆盖访客缓存归属、权限失效处理、可取消网络请求、切页评分、白板事件兼容和互动沙箱。内置课复测为 20/30，在线混合测验为 28/30。在线复核使用真实后端和确定性测试模型。
+
+## 我与队友的任务及 AI 分工
+
+| 负责人 | 阶段 | 交付内容与当前状态 |
+| --- | --- | --- |
+| 我及当前 AI | 第 1–3 期，共 25 点 | 连接、生成和课程库，课堂播放器及测验，多智能体和随堂工具。已完成原生实现、代码复核、问题修复、模拟器验收和交接说明。 |
+| 队友及队友 AI | 第 4–6 期，共 25 点 | 接手课程工作台与编辑、文件夹、知识库、PBL 和沙箱预览，以及导出、服务配置、身份接入、国际化、同步和媒体离线包。具体阶段验收沿用六期计划。 |
+| 双方 | 联调与课程提交 | 合并后回归已有学习流程，补充真机与真实供应商验证，完成报告、运行录屏、签名 APK 和源码包，并在报告中说明各成员与 AI 的实际工作范围。 |
+
+接手入口见 [开发交接](docs/ANDROID_HANDOFF.md)、[六期计划](docs/OPENMAIC_ANDROID_ROADMAP.md) 和 [验收记录](docs/ANDROID_VERIFICATION.md)。完整课程编辑、知识库、项目工作区及导出按第 4–6 期继续实现。真机语音、商业模型、扩展文档解析和在线媒体仍需对应环境实测。
 
 ## 运行
 
-从 Git 克隆项目后，可运行 `git submodule update --init` 获取联调使用的 OpenMAIC 后端源码。
+1. 在本地工作区运行 `git clone https://github.com/RRRmazing/OpenMaic-Android.git` 获取 Android 工程，再运行 `git clone https://github.com/THU-MAIC/OpenMAIC.git OpenMaic` 获取同级上游源码。两个目录各自使用独立 Git 仓库。
+2. Android Studio 打开 `OpenMaic-Android`。使用 JDK 17 或更高版本与 SDK 36，最低支持 API 26。进入本目录运行 `gradlew.bat :app:assembleDebug :app:lintDebug`。
+3. 调试包位于 `app/build/outputs/apk/debug/app-debug.apk`。从首页进入「5 分钟学会用 OpenMAIC」可体验离线课。
+4. 按同级上游部署说明配置 PostgreSQL 和服务端模型。在应用设置中连接服务。调试包允许本机或私有 IPv4 的 HTTP，例如模拟器使用 `http://10.0.2.2:3000`。正式包要求 HTTPS。
+5. 测试模型和联调脚本保留在 `tools/verification`，运行方法见验收记录。测试会生成自己的临时输出。
 
-1. 用 Android Studio 打开本目录。选择 JDK 17 或更高版本，安装 Android SDK 36。应用最低支持 Android 8.0（API 26）。
-2. 运行 `gradlew.bat :app:assembleDebug`。生成的 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
-3. 打开应用，点击「5 分钟学会用 OpenMAIC」体验随安装包提供的中文入门课。
-4. 使用服务端功能时，按 [OpenMAIC 本地部署说明](OpenMAIC/README-zh.md#-快速开始) 配置 PostgreSQL 和模型。调试包上的 Android 模拟器可用 `http://10.0.2.2:3000` 连接宿主机。真机可以使用可访问的 HTTPS 地址，也可以用调试包连接局域网内的私有 IPv4 开发地址。正式包要求 HTTPS。
-5. 在「设置」填写服务根地址和可选访问码，点击「连接」。本地 HTTP 测试服务可使用 `COOKIE_SECURE=0`。HTTPS 部署沿用服务端的 Secure Cookie 配置，模型密钥留在服务端。确定性联调可按 [第 1–3 期验收指引](docs/ANDROID_VERIFICATION.md) 启动测试模型。
-
-课堂里的语音识别和没有现成音频时的朗读使用系统语音服务。附带音频的官方入门课可以离线播放。服务暂不可达时可尝试打开已缓存的同一访客课程，在线媒体资源需要原服务可达。服务拒绝访问后，重新验证前会隐藏受影响的缓存。
-
-## 工程结构
-
-| 位置 | 职责 |
-|---|---|
-| `ClassroomViewModel.kt` | 生成任务、课程和课堂会话状态 |
-| `CourseRepository.kt` | 通过 OkHttp 访问 OpenMAIC HTTP/SSE，管理会话 Cookie、课程缓存与学习状态 |
-| `MainActivity.kt`、`ClassroomScreen.kt` | Compose 首页、生成与课堂交互 |
-| `SceneContent.kt`、`Narration.kt` | 课件、隔离的 HTML 互动、动作和讲解音频 |
-| `OpenMAIC/` | 课程数据、接口、前端样式与服务实现的上游源码 |
-
-内置课程、角色头像和标志图来自工作区的 [OpenMAIC 原项目](OpenMAIC/README-zh.md)，授权文本随应用资源提供。Android 界面基于上游的紫色强调、浅灰/深色背景、圆角卡片和课堂分区设计重新排布。
+内置课程、头像和标志来自 OpenMAIC，上游 MIT 授权文本保留在 `app/src/main/assets/openmaic-license.txt`。已缓存的在线课程仍需原服务提供在线媒体。正式包发布还需要签名配置。

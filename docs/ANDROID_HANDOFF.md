@@ -12,7 +12,7 @@ Android 学习端已完成六期计划的第 1–3 期，共 25 点。课程生�
 
 ## 安卓模块与后端服务
 
-Android 工程在仓库根目录，使用 Kotlin、Jetpack Compose、ViewModel 和 OkHttp。后端以 Git 子模块放在 `OpenMAIC/`，本次联调基线为提交 `e205e05e`。Next.js 和 PostgreSQL 承担课程、生成任务和会话持久化，服务端配置模型、资料提取及媒体能力。Android 保存学习状态并负责交互和呈现，模型密钥由服务端管理。
+Android 工程在本地工作区的 `OpenMaic-Android/` 目录，并使用独立 Git 仓库，使用 Kotlin、Jetpack Compose、ViewModel 和 OkHttp。后端在同级的 `OpenMaic/` 目录，保留上游自己的 Git 仓库，本次联调基线为提交 `e205e05e`。Next.js 和 PostgreSQL 承担课程、生成任务和会话持久化，服务端配置模型、资料提取及媒体能力。Android 保存学习状态并负责交互和呈现，模型密钥由服务端管理。
 
 | 入口 | 维护职责 |
 | --- | --- |
@@ -35,9 +35,9 @@ Android 工程在仓库根目录，使用 Kotlin、Jetpack Compose、ViewModel �
 
 ## 接手后优先做什么
 
-1. **第 4 期从课程文件夹或一门现有课程的编辑入口开始。** 复用当前课程库和服务会话，查看 [课程文件夹接口](../OpenMAIC/app/api/folders)、[工作台会话接口](../OpenMAIC/app/api/agent/sessions)、[课程及发布接口](../OpenMAIC/app/api/stages)。先做一条保存和重开可验证的路径，再接完整大纲编辑、按页修改、撤销和发布。回归检查生成中的课程、编辑冲突和课程可见性。
-2. **第 5 期扩展资料与项目。** 优先核对 [资料库](../OpenMAIC/app/api/materials/library)、[PBL v3](../OpenMAIC/app/api/pbl/v3) 和 [沙箱接口](../OpenMAIC/app/api/sandbox) 的权限、能力开关与预览约束，再接资料引用、导师、任务、评价和产物预览。
-3. **第 6 期完成导出与交付。** 按路线图实现导入导出、服务与语音配置、宿主身份、国际化、跨端同步和课程媒体离线包。导出可先从 [上游导出实现](../OpenMAIC/lib/export) 和 [视频导出接口](../OpenMAIC/app/api/export-video) 查入口。
+1. **第 4 期从课程文件夹或一门现有课程的编辑入口开始。** 复用当前课程库和服务会话，查看 [课程文件夹接口](../../OpenMaic/app/api/folders)、[工作台会话接口](../../OpenMaic/app/api/agent/sessions)、[课程及发布接口](../../OpenMaic/app/api/stages)。先做一条保存和重开可验证的路径，再接完整大纲编辑、按页修改、撤销和发布。回归检查生成中的课程、编辑冲突和课程可见性。
+2. **第 5 期扩展资料与项目。** 优先核对 [资料库](../../OpenMaic/app/api/materials/library)、[PBL v3](../../OpenMaic/app/api/pbl/v3) 和 [沙箱接口](../../OpenMaic/app/api/sandbox) 的权限、能力开关与预览约束，再接资料引用、导师、任务、评价和产物预览。
+3. **第 6 期完成导出与交付。** 按路线图实现导入导出、服务与语音配置、宿主身份、国际化、跨端同步和课程媒体离线包。导出可先从 [上游导出实现](../../OpenMaic/lib/export) 和 [视频导出接口](../../OpenMaic/app/api/export-video) 查入口。
 
 ## 跑通与复测
 

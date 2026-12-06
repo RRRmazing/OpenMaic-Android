@@ -18,7 +18,7 @@
 
 ## 环境与方法
 
-- 工作区 OpenMAIC 提交 `e205e05e`，Next.js 16.3.3，独立 PostgreSQL 17.11 测试库。OpenMAIC 的路由、生成流水线、Pi 导演和数据库均按本地源码运行。
+- 工作区 OpenMaic 提交 `e205e05e`，Next.js 16.3.3，独立 PostgreSQL 17.11 测试库。OpenMAIC 的路由、生成流水线、Pi 导演和数据库均按本地源码运行。
 - 首测使用 Android Studio JBR，复核使用 JDK 21。Gradle 为 9.5.0，编译 SDK 为 36，Pixel 9 Pro 模拟器系统镜像为 API 37.1。
 - 在线联调使用只监听回环地址的确定性 OpenAI Chat Completions 测试供应商，输入输出可复现。真实商业模型的质量、响应速度、费用和各厂商媒体服务不在这次验证证据中。
 - 通过 ADB 安装 APK，以应用正常入口操作。截图来自模拟器界面。
@@ -38,9 +38,9 @@
 
 ADB 程序和 ADB 服务端口可用 `--adb`、`--adb-port` 指定，OpenMAIC 地址用 `--server` 指定。联调请选专用模拟器和测试数据库，脚本会创建、重命名和删除测试课程。课堂控制用例放在在线用例之后，沿用已配置的服务。
 
-1. 在项目根目录启动测试模型。进入 `OpenMAIC` 后安装上游依赖并启动专用 PostgreSQL。可以使用上游的 `pnpm install` 和 `pnpm db:up`，也可以使用本机独立数据库。
-2. 把下列 YAML 保存为测试配置，用 `OPENMAIC_CONFIG` 指向它。在同一个服务进程配置 `DATABASE_URL` 和 `ALLOW_LOCAL_NETWORKS=true`。运行在线脚本时设置测试用 `ACCESS_CODE=openmaic-local-verification-2026`，本地 HTTP 测试可设置 `COOKIE_SECURE=0`。手动验证无访问码连接时，从测试进程移除 `ACCESS_CODE` 后重启服务，并在设置中留空。部署参数见 [OpenMAIC 配置文档](../OpenMAIC/packages/docs/content/docs/configuration.mdx)。
-3. 在 `OpenMAIC` 运行 `pnpm dev --hostname 127.0.0.1 --port 3300`。宿主机先检查 `http://127.0.0.1:3300/api/health`。安装调试包后，模拟器使用 `http://10.0.2.2:3300`。
+1. 在 `OpenMaic-Android` 目录启动测试模型。进入同级的 `OpenMaic` 后安装上游依赖并启动专用 PostgreSQL。可以使用上游的 `pnpm install` 和 `pnpm db:up`，也可以使用本机独立数据库。
+2. 把下列 YAML 保存为测试配置，用 `OPENMAIC_CONFIG` 指向它。在同一个服务进程配置 `DATABASE_URL` 和 `ALLOW_LOCAL_NETWORKS=true`。运行在线脚本时设置测试用 `ACCESS_CODE=openmaic-local-verification-2026`，本地 HTTP 测试可设置 `COOKIE_SECURE=0`。手动验证无访问码连接时，从测试进程移除 `ACCESS_CODE` 后重启服务，并在设置中留空。部署参数见 [OpenMAIC 配置文档](../../OpenMaic/packages/docs/content/docs/configuration.mdx)。
+3. 在 `OpenMaic` 运行 `pnpm dev --hostname 127.0.0.1 --port 3300`。宿主机先检查 `http://127.0.0.1:3300/api/health`。安装调试包后，模拟器使用 `http://10.0.2.2:3300`。
 
 通过 USB 调试或专用模拟器复核时，也可以运行 `adb -s emulator-5554 reverse tcp:3300 tcp:3300` 后在应用中填写 `http://127.0.0.1:3300`。运行在线脚本时，`--server` 使用同一地址。
 
