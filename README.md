@@ -19,7 +19,7 @@ Kotlin 和 Jetpack Compose 实现的 OpenMAIC 学习客户端，采用 ViewModel
 | 队友及队友 AI | 第 4–6 期，共 25 点 | 接手课程工作台与编辑、文件夹、知识库、PBL 和沙箱预览，以及导出、服务配置、身份接入、国际化、同步和媒体离线包。具体阶段验收沿用六期计划。 |
 | 双方 | 联调与课程提交 | 合并后回归已有学习流程，补充真机与真实供应商验证，完成报告、运行录屏、签名 APK 和源码包，并在报告中说明各成员与 AI 的实际工作范围。 |
 
-接手入口见 [开发交接](docs/ANDROID_HANDOFF.md)、[六期计划](docs/OPENMAIC_ANDROID_ROADMAP.md) 和 [验收记录](docs/ANDROID_VERIFICATION.md)。完整课程编辑、知识库、项目工作区及导出按第 4–6 期继续实现。真机语音、商业模型、扩展文档解析和在线媒体仍需对应环境实测。
+接手入口见 [开发交接](docs/ANDROID_HANDOFF.md)、[六期计划](docs/OPENMAIC_ANDROID_ROADMAP.md) 和 [验收记录](docs/ANDROID_VERIFICATION.md)。人工逐项操作使用 [现场验收清单](docs/现场验收.md)。完整课程编辑、知识库、项目工作区及导出按第 4–6 期继续实现。真机语音、商业模型、扩展文档解析和在线媒体仍需对应环境实测。
 
 ## 运行
 
