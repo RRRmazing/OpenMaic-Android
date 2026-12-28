@@ -362,22 +362,26 @@ def verify_classroom_controls(device):
     device.back()
     device.tap("发起讨论", exact=True)
     try:
-        device.find("课堂白板", timeout=1)
+        # The fixture can delay this round if a prior cancellation is in history.
+        device.find("课堂白板", timeout=20)
         device.tap("关闭", exact=True)
     except AssertionError:
         pass
+    device.find("发送", exact=True, timeout=45)
     device.find("叶片通过叶绿素吸收光能")
     device.find("我想比较同一株植物")
     device.screenshot("15-roundtable")
     device.tap_node(next(node for node in device.nodes() if node.get("class") == "android.widget.EditText"))
-    device.enter("Stop this stream")
+    # Keep the fixture trigger, but distinguish this turn from restored messages.
+    stop_prompt = f"Stop this stream {time.time_ns()}"
+    device.enter(stop_prompt)
     device.back()
     device.tap("发送", exact=True)
     device.tap("停止", exact=True)
     device.find("发送", exact=True)
     time.sleep(15)
     visible = [node.get("text", "") for node in device.nodes()]
-    stopped_at = visible.index("Stop this stream")
+    stopped_at = visible.index(stop_prompt)
     assert not any("叶片通过叶绿素吸收光能" in text for text in visible[stopped_at + 1:]), (
         "A stopped reply was still presented"
     )
