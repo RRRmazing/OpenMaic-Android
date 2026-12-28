@@ -17,12 +17,15 @@ internal fun JSONArray?.strings(): List<String> =
 internal fun JSONObject.str(key: String, fallback: String = "") =
     (opt(key) as? String)?.takeIf { it.isNotBlank() } ?: fallback
 
-internal data class Course(val document: JSONObject, val server: String, val guide: Boolean = false) {
+internal data class Course(val document: JSONObject, val server: String, val guide: Boolean = false,
+    val archive: java.io.File? = null, val learningScope: String = server,
+    val clipTypes: Map<String, String> = emptyMap()) {
     val stage = document.getJSONObject("stage")
     val id = stage.getString("id")
     val title = stage.str("name", "课堂")
     val description = stage.str("description")
     val scenes = document.items("scenes").sortedBy { it.optInt("order") }
+    val quizVersions = mutableMapOf<String, String>()
     val agents = stage.items("generatedAgentConfigs")
     val finished = guide || document.optJSONObject("outline")?.optBoolean("generationComplete", true) != false
 }
@@ -34,7 +37,15 @@ internal data class CourseCard(
     val count: Int,
     val guide: Boolean = false,
     val cached: Boolean = false,
+    val folderId: String? = null,
 )
+
+internal data class CourseFolder(val id: String, val name: String)
+
+// null selects all courses, "" selects only unfiled courses.
+internal fun CourseCard.matches(folder: String?, query: String): Boolean =
+    (folder == null || folderId.orEmpty() == folder) &&
+        (title.contains(query, ignoreCase = true) || description.contains(query, ignoreCase = true))
 
 internal data class Run(val data: JSONObject) {
     val id = data.getString("id")

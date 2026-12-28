@@ -25,7 +25,7 @@ internal class Narration(private val context: Context, private val repo: CourseR
     private val engine = TextToSpeech(context.applicationContext) { ready.complete(it == TextToSpeech.SUCCESS) }
     private val playback = Mutex()
 
-    suspend fun play(course: Course, action: JSONObject, speed: Float): Boolean = playback.withLock {
+    suspend fun play(course: Course, action: JSONObject, speed: Float, voice: VoicePreferences): Boolean = playback.withLock {
         val direct = action.str("audioUrl")
         val id = action.str("audioId")
         val spoken = action.str("text")
@@ -35,7 +35,7 @@ internal class Narration(private val context: Context, private val repo: CourseR
             course.server.isNotBlank() && id.isNotBlank() -> "/api/persistence/assets/${android.net.Uri.encode(id)}/content"
             else -> ""
         }
-        if (!action.optBoolean("audioInvalidated") && source.isNotBlank()) {
+        if (!voice.deviceOnly && !action.optBoolean("audioInvalidated") && source.isNotBlank()) {
             val played = try {
                 withTimeoutOrNull(90_000) { playAudio(course, source, speed) } == true
             } catch (e: CancellationException) {
@@ -55,6 +55,7 @@ internal class Narration(private val context: Context, private val repo: CourseR
                 fun finish(success: Boolean) {
                     if (delivered.compareAndSet(false, true) && continuation.isActive) continuation.resume(success)
                 }
+                engine.setPitch(voice.pitch)
                 engine.setSpeechRate(speed)
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) = Unit
@@ -78,9 +79,10 @@ internal class Narration(private val context: Context, private val repo: CourseR
     private suspend fun playAudio(course: Course, source: String, speed: Float): Boolean {
         var cached: File? = null
         try {
-            if (!course.guide) {
-                val uri = URL(URL(course.server + "/"), source)
-                val bytes = repo.media(course.server, uri)
+            if (!course.guide || course.archive != null) {
+                val bytes = if (course.archive != null) withContext(Dispatchers.IO) {
+                    archiveMedia(course.archive, source)
+                } else repo.media(course.server, URL(URL(course.server + "/"), source))
                 withContext(Dispatchers.IO) {
                     val file = File.createTempFile("narration-", ".audio", context.cacheDir)
                     cached = file
@@ -91,7 +93,7 @@ internal class Narration(private val context: Context, private val repo: CourseR
             try {
                 player.setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
-                if (course.guide) {
+                if (course.guide && course.archive == null) {
                     require(source.startsWith("/guide-course/") && ".." !in source)
                     context.assets.openFd(source.removePrefix("/")).use {
                         player.setDataSource(it.fileDescriptor, it.startOffset, it.length)

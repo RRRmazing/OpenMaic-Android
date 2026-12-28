@@ -58,7 +58,7 @@ internal class CourseRepository(private val app: Application) {
         val previousEndpoint = server
         if (previousEndpoint.isNotBlank()) {
             val legacy = key("", guide.id, "chat")
-            val scoped = key(previousEndpoint, guide.id, "chat")
+            val scoped = key(learningScope(previousEndpoint), guide.id, "chat")
             prefs.getString(legacy, null)?.let { history ->
                 prefs.edit {
                     if (!prefs.contains(scoped)) putString(scoped, history)
@@ -72,6 +72,27 @@ internal class CourseRepository(private val app: Application) {
     fun saveServer(value: String) = prefs.edit { putString("server", value) }
     fun darkMode() = prefs.getBoolean("dark", false)
     fun saveDark(value: Boolean) = prefs.edit { putBoolean("dark", value) }
+
+    fun englishSettings() = prefs.getBoolean("englishSettings", false)
+    fun saveEnglishSettings(value: Boolean) = prefs.edit { putBoolean("englishSettings", value) }
+
+    fun voicePreferences() = VoicePreferences(
+        prefs.getFloat("voiceSpeed", 1f), prefs.getBoolean("voiceMute", false),
+        prefs.getBoolean("deviceOnly", false), prefs.getFloat("voicePitch", 1f),
+    )
+
+    fun saveVoice(value: VoicePreferences) = prefs.edit {
+        putFloat("voiceSpeed", value.speed)
+        putBoolean("voiceMute", value.mute)
+        putBoolean("deviceOnly", value.deviceOnly)
+        putFloat("voicePitch", value.pitch)
+    }
+
+    fun visitorLabel(base: String) = cookieValue(base, "anonymous_id")?.let { digest("$base/$it").take(8) }
+
+    suspend fun modelSettings(base: String, change: JSONObject? = null) = withContext(Dispatchers.IO) {
+        parseSettings(json(base, "/api/model-config", if (change == null) "GET" else "PUT", change))
+    }
 
     fun normalize(raw: String): String {
         val uri = runCatching { URI(raw.trim().trimEnd('/')) }.getOrNull()
@@ -127,7 +148,7 @@ internal class CourseRepository(private val app: Application) {
                 val available = stages.map { item ->
                     val id = item.getString("id")
                     CourseCard(id, item.str("name", "课堂"), item.str("description"), item.optInt("sceneCount"),
-                        cached = cache(base, id).baseFile.exists())
+                        cached = cache(base, id).baseFile.exists(), folderId = item.str("folderId").ifBlank { null })
                 }
                 val visibleFiles = available.mapTo(hashSetOf()) { "${digest(it.id)}.json" }
                 folder(base).listFiles().orEmpty().filter { it.extension == "json" && it.name !in visibleFiles }
@@ -152,7 +173,7 @@ internal class CourseRepository(private val app: Application) {
     suspend fun course(base: String, id: String): Course {
         if (id == guide.id) return guide
         val result = try {
-            Course(json(base, "/api/stages/${segment(id)}"), base)
+            Course(json(base, "/api/stages/${segment(id)}"), base, learningScope = learningScope(base))
         } catch (e: IOException) {
             if (e is ApiException && e.status == 401) markAccessDenied(base)
             if (e is ApiException && e.status in listOf(403, 404)) {
@@ -160,15 +181,137 @@ internal class CourseRepository(private val app: Application) {
             }
             if (!canUseCache(e) || !offlineAllowed(base)) throw e
             val local = withContext(Dispatchers.IO) { synchronized(cacheLock) { readCache(cache(base, id), base) } }
-            return local ?: throw e
+            if (local == null) throw e
+            migrateQuizAnswers(local, local)
+            return local
         }
         withContext(Dispatchers.IO) {
             synchronized(cacheLock) {
                 // A cache write failure should not turn a successful fetch into an old lesson.
-                runCatching { writeCache(cache(base, id), result.document) }
+                runCatching { cacheCourse(result) }
             }
         }
         return result
+    }
+
+    // Never edit a stale fallback from the offline course cache.
+    suspend fun editableCourse(base: String, id: String): Course {
+        require(id != guide.id) { "内置入门课只读" }
+        val course = Course(json(base, "/api/stages/${segment(id)}"), base, learningScope = learningScope(base))
+        check(course.id == id && course.finished) { "课程尚未生成完成，暂不可编辑" }
+        check(course.scenes.isNotEmpty() && course.scenes.all { it.str("id").isNotBlank() } &&
+            course.scenes.distinctBy { it.str("id") }.size == course.scenes.size) { "场景为空或标识异常，无法编辑" }
+        return course
+    }
+
+    private suspend fun checkCurrent(original: Course) {
+        val latest = editableCourse(original.server, original.id)
+        val unchanged = withContext(Dispatchers.Default) { stableJson(original.document) == stableJson(latest.document) }
+        if (!unchanged) throw ApiException(409, "课程已在其他位置修改，请重新打开最新版本")
+    }
+
+    suspend fun saveEdits(original: Course, document: JSONObject, previous: JSONObject) {
+        val base = original.server
+        val id = original.id
+        // The upstream PUT has no If-Match support. Check the entire source immediately before writing.
+        checkCurrent(original)
+        val result = json(base, "/api/stages/${segment(id)}", "PUT", document)
+        if (!result.optBoolean("success")) throw IOException("未收到保存确认，请重新打开核对")
+        withContext(Dispatchers.IO) {
+            synchronized(cacheLock) {
+                runCatching { cacheCourse(Course(document, base, learningScope = original.learningScope)) }.onFailure { cache(base, id).delete() }
+                editFile(base, id, "draft").delete()
+                runCatching { saveSnapshot(base, id, "previous", document, previous) }
+                    .onFailure { editFile(base, id, "previous").delete() }
+            }
+        }
+    }
+
+    private fun editFile(base: String, id: String, kind: String) =
+        AtomicFile(File(folder(base), "workbench/${digest(id)}-$kind.json"))
+
+    private fun signature(document: JSONObject): String {
+        // PUT sets stage.updatedAt on the server. Compare all other content for local recovery.
+        val copy = JSONObject(document.toString())
+        copy.getJSONObject("stage").remove("updatedAt")
+        return digest(stableJson(copy))
+    }
+
+    private fun saveSnapshot(base: String, id: String, kind: String, document: JSONObject, snapshot: JSONObject) {
+        writeCache(editFile(base, id, kind), snapshot.put("source", signature(document)))
+    }
+
+    suspend fun editorSnapshot(course: Course, kind: String): JSONObject? = withContext(Dispatchers.IO) {
+        val file = editFile(course.server, course.id, kind)
+        val data = synchronized(cacheLock) {
+            runCatching { JSONObject(file.readFully().toString(Charsets.UTF_8)) }.getOrNull()
+        }
+        data?.takeIf { it.str("source") == signature(course.document) }
+    }
+
+    suspend fun keepDraft(course: Course, snapshot: JSONObject?) = withContext(Dispatchers.IO) {
+        synchronized(cacheLock) {
+            if (snapshot == null) editFile(course.server, course.id, "draft").delete()
+            else saveSnapshot(course.server, course.id, "draft", course.document, snapshot)
+        }
+    }
+
+    suspend fun isPublic(course: Course) =
+        json(course.server, "/api/stages/${segment(course.id)}/status").getBoolean("isPublic")
+
+    fun classroomLink(course: Course) = "${course.server}/classroom/${segment(course.id)}"
+
+    suspend fun publish(course: Course, makePublic: Boolean) {
+        if (makePublic) checkCurrent(course)
+        val action = if (makePublic) "publish" else "unpublish"
+        val result = json(course.server, "/api/stages/${segment(course.id)}/$action", "POST")
+        check(result.optBoolean("success")) { "未收到服务确认，请重新查看发布状态" }
+    }
+
+    suspend fun discardCachedCourse(base: String, id: String) = withContext(Dispatchers.IO) {
+        synchronized(cacheLock) { cache(base, id).delete() }
+    }
+
+    private fun cacheCourse(course: Course) {
+        val file = cache(course.server, course.id)
+        // Attribute pre-editor answers only to the questions actually present in the old cache.
+        if (course.scenes.any { it.str("type") == "quiz" && prefs.contains(key(course.learningScope, course.id, "quiz:${it.str("id")}")) })
+            migrateQuizAnswers(course, readCache(file, course.server))
+        writeCache(file, course.document)
+    }
+
+    private fun migrateQuizAnswers(course: Course, old: Course?) {
+        course.scenes.filter { it.str("type") == "quiz" }.forEach { scene ->
+            val id = scene.str("id")
+            val legacy = key(course.learningScope, course.id, "quiz:$id")
+            val saved = prefs.getString(legacy, null) ?: return@forEach
+            val version = if (old != null && old.scenes.any { it.str("id") == id && it.str("type") == "quiz" })
+                quizVersion(old, id) else "$id:unverified"
+            val versioned = key(course.learningScope, course.id, "quiz:$version")
+            prefs.edit {
+                if (!prefs.contains(versioned)) putString(versioned, saved)
+                remove(legacy)
+            }
+        }
+    }
+
+    suspend fun folders(base: String): List<CourseFolder> =
+        json(base, "/api/folders").getJSONArray("folders").objects().map {
+            CourseFolder(it.getString("id"), it.getString("name"))
+        }
+
+    suspend fun saveFolder(base: String, id: String?, name: String) {
+        val body = obj("name" to name.trim())
+        if (id == null) json(base, "/api/folders", "POST", body)
+        else json(base, "/api/folders/${segment(id)}", "PATCH", body)
+    }
+
+    suspend fun ungroupFolder(base: String, id: String) {
+        json(base, "/api/folders/${segment(id)}?mode=ungroup", "DELETE")
+    }
+
+    suspend fun moveCourse(base: String, id: String, folderId: String?) {
+        json(base, "/api/folders/members", "POST", obj("stageId" to id, "folderId" to folderId))
     }
 
     suspend fun rename(base: String, id: String, title: String) {
@@ -186,10 +329,88 @@ internal class CourseRepository(private val app: Application) {
 
     suspend fun delete(base: String, id: String) {
         json(base, "/api/stages/${segment(id)}", "DELETE")
-        withContext(Dispatchers.IO) { synchronized(cacheLock) { cache(base, id).delete() } }
+        withContext(Dispatchers.IO) {
+            synchronized(cacheLock) {
+                cache(base, id).delete()
+                editFile(base, id, "draft").delete()
+                editFile(base, id, "previous").delete()
+            }
+        }
+        clearLearningData(base, id)
+    }
+
+    fun clearLearningData(base: String, id: String) {
         prefs.edit {
-            listOf("page", "notes", "draft", "chat").forEach { remove(key(base, id, it)) }
+            listOf("page", "notes", "draft", "chat").forEach { remove(key(learningScope(base), id, it)) }
             allQuizKeys(base, id).forEach { remove(it) }
+        }
+    }
+
+    suspend fun materials(base: String, folder: String, query: String, before: String): MaterialPage {
+        val path = buildString {
+            append("/api/materials/library?sources=1&limit=30")
+            if (folder.isNotEmpty()) append("&folderId=" + segment(folder))
+            if (query.isNotBlank()) append("&query=" + segment(query.trim()))
+            if (before.isNotEmpty()) append("&limits=0&before=" + segment(before))
+        }
+        val data = json(base, path)
+        val folders = if (before.isEmpty()) json(base, "/api/materials/folders").items("folders").map {
+            MaterialFolder(it.getString("id"), it.getString("name"), it.optInt("materialCount"))
+        } else emptyList()
+        return MaterialPage(data.items("materials").filter { it.str("kind") == "source" }.map(::MaterialFile),
+            folders, data.str("nextBefore"), data.optJSONObject("limits")?.let {
+                "资料 ${it.optInt("usedCount")} / ${it.optInt("maxCount")}  ·  已用 ${materialSize(it.optLong("usedBytes"))}"
+            }.orEmpty())
+    }
+
+    private fun materialPath(id: String, folder: Boolean = false): String {
+        require(id.isNotBlank() && id != "." && id != "..")
+        return "/api/materials/" + (if (folder) "folders/" else "") + segment(id)
+    }
+
+    suspend fun extraction(base: String, id: String): JSONObject {
+        val file = json(base, materialPath(id)).getJSONObject("material")
+        require(file.str("materialId") == id && file.str("kind") == "source")
+        return file.optJSONObject("extraction") ?: JSONObject()
+    }
+
+    suspend fun changeMaterial(base: String, action: MaterialAction, value: String) {
+        val id = action.id
+        val folders = "/api/materials/folders"
+        val name = obj("name" to value.trim())
+        when (action.type) {
+            MaterialOp.CREATE -> json(base, folders, "POST", name)
+            MaterialOp.FOLDER_NAME -> json(base, materialPath(id, folder = true), "PATCH", name)
+            MaterialOp.FOLDER_DELETE -> json(base, materialPath(id, folder = true), "DELETE")
+            MaterialOp.RENAME -> json(base, materialPath(id), "PATCH", name)
+            MaterialOp.DELETE -> json(base, materialPath(id), "DELETE")
+            MaterialOp.EXTRACT -> json(base, materialPath(id) + "/extraction", "POST")
+            MaterialOp.MOVE -> json(base, "/api/materials/move", "POST",
+                obj("materialIds" to JSONArray(listOf(id)), "folderId" to value.ifEmpty { null }))
+        }
+    }
+
+    suspend fun original(base: String, id: String, destination: Uri? = null): String {
+        val call = request(base, materialPath(id) + "/original", "GET").header("Accept", "*/*").build()
+        return execute(http.newCall(call)) { response ->
+            checkResponse(base, response)
+            val input = requireNotNull(response.body).byteStream()
+            if (destination == null) {
+                val reader = input.bufferedReader(Charsets.UTF_8)
+                val excerpt = StringBuilder()
+                while (excerpt.length <= 3000) {
+                    val ch = reader.read()
+                    if (ch < 0) break
+                    excerpt.append(ch.toChar())
+                }
+                require(excerpt.isNotBlank() && '\u0000' !in excerpt && '\uFFFD' !in excerpt) { "需要 UTF-8 文本原件" }
+                excerpt.take(3000).toString().dropLastWhile { it.isHighSurrogate() } +
+                    if (excerpt.length > 3000) "…（已截取）" else ""
+            } else {
+                val out = app.contentResolver.openOutputStream(destination, "wt") ?: throw IOException("无法写入原件")
+                out.use { input.copyTo(it) }
+                ""
+            }
         }
     }
 
@@ -241,7 +462,8 @@ internal class CourseRepository(private val app: Application) {
 
     suspend fun confirm(base: String, run: Run, outlines: JSONArray?) {
         val revision = requireNotNull(run.outline).getInt("revision")
-        val body = obj("commandId" to "android-confirm-$revision", "outlineRevision" to revision)
+        val suffix = if (outlines == null) "" else "-${digest(stableJson(outlines)).take(24)}"
+        val body = obj("commandId" to "android-confirm-$revision$suffix", "outlineRevision" to revision)
         if (outlines != null) body.put("outlines", outlines)
         json(base, "/api/generation-runs/${segment(run.id)}/confirm-outline", "POST", body)
     }
@@ -255,23 +477,32 @@ internal class CourseRepository(private val app: Application) {
         json(base, "/api/generation-runs/${segment(run.id)}", "DELETE")
     }
 
-    fun lastRun(base: String) = prefs.getString(key(base, "", "run"), "").orEmpty()
-    fun saveRun(base: String, id: String) = prefs.edit { putString(key(base, "", "run"), id) }
-    fun page(course: Course) = prefs.getInt(key(course.server, course.id, "page"), 0)
-    fun savePage(course: Course, page: Int) = prefs.edit { putInt(key(course.server, course.id, "page"), page) }
-    fun notes(course: Course) = prefs.getString(key(course.server, course.id, "notes"), "").orEmpty()
-    fun saveNotes(course: Course, notes: String) = prefs.edit { putString(key(course.server, course.id, "notes"), notes) }
-    fun draft(course: Course) = prefs.getString(key(course.server, course.id, "draft"), "").orEmpty()
-    fun saveDraft(course: Course, value: String) = prefs.edit { putString(key(course.server, course.id, "draft"), value) }
+    fun lastRun(base: String) = prefs.getString(key(learningScope(base), "", "run"), "").orEmpty()
+    fun saveRun(base: String, id: String) = prefs.edit { putString(key(learningScope(base), "", "run"), id) }
+    fun page(course: Course) = prefs.getInt(key(course.learningScope, course.id, "page"), 0)
+    fun savePage(course: Course, page: Int) = prefs.edit { putInt(key(course.learningScope, course.id, "page"), page) }
+    fun notes(course: Course) = prefs.getString(key(course.learningScope, course.id, "notes"), "").orEmpty()
+    fun saveNotes(course: Course, notes: String) = prefs.edit { putString(key(course.learningScope, course.id, "notes"), notes) }
+    fun draft(course: Course) = prefs.getString(key(course.learningScope, course.id, "draft"), "").orEmpty()
+    fun saveDraft(course: Course, value: String) = prefs.edit { putString(key(course.learningScope, course.id, "draft"), value) }
+    fun quizVersion(course: Course, sceneId: String): String {
+        if (course.guide) return sceneId
+        return course.quizVersions.getOrPut(sceneId) {
+            val questions = course.scenes.firstOrNull { it.str("id") == sceneId }
+                ?.optJSONObject("content")?.optJSONArray("questions")
+            "$sceneId:${digest(stableJson(questions))}"
+        }
+    }
+
     fun quiz(course: Course, sceneId: String): JSONObject =
-        runCatching { JSONObject(prefs.getString(key(course.server, course.id, "quiz:$sceneId"), "{}").orEmpty()) }
+        runCatching { JSONObject(prefs.getString(key(course.learningScope, course.id, "quiz:${quizVersion(course, sceneId)}"), "{}").orEmpty()) }
             .getOrDefault(JSONObject())
     fun saveQuiz(course: Course, sceneId: String, state: JSONObject) = prefs.edit {
-        putString(key(course.server, course.id, "quiz:$sceneId"), state.toString())
+        putString(key(course.learningScope, course.id, "quiz:${quizVersion(course, sceneId)}"), state.toString())
     }
 
     fun chatHistory(course: Course, endpoint: String): List<ChatLine> {
-        val raw = prefs.getString(key(endpoint, course.id, "chat"), "[]").orEmpty()
+        val raw = prefs.getString(key(if (course.guide) learningScope(endpoint) else course.learningScope, course.id, "chat"), "[]").orEmpty()
         return runCatching {
             JSONArray(raw).objects().map { ChatLine(it.getString("id"), it.str("role"), it.str("name"), it.str("text")) }
         }.getOrDefault(emptyList())
@@ -281,7 +512,7 @@ internal class CourseRepository(private val app: Application) {
         val messages = history.takeLast(60).map {
             obj("id" to it.id, "role" to it.role, "name" to it.name, "text" to it.text)
         }
-        prefs.edit { putString(key(endpoint, course.id, "chat"), JSONArray(messages).toString()) }
+        prefs.edit { putString(key(if (course.guide) learningScope(endpoint) else course.learningScope, course.id, "chat"), JSONArray(messages).toString()) }
     }
 
     suspend fun replyBoard(base: String, event: JSONObject, shown: Boolean) {
@@ -289,6 +520,49 @@ internal class CourseRepository(private val app: Application) {
             "queryId" to event.str("queryId"), "stageId" to event.str("stageId"),
             "visibility" to if (shown) "open" else "closed",
         ))
+    }
+
+    private suspend fun studySession(course: Course, create: Boolean): String? {
+        val base = course.server
+        check(base.isNotBlank() && !course.guide && course.finished && offlineAllowed(base))
+        val owner = json(base, "/api/persistence/learner-key").getString("learnerKey")
+        check(owner.isNotBlank() && learningScope(base) == course.learningScope) { "身份已变化，请重新打开课程" }
+        val path = "/api/persistence/runtime"
+        val sessions = json(base, "$path/stages/${segment(course.id)}/learners/${segment(owner)}/sessions")
+            .items("items").filter { it.str("kind") == "androidStudy" && it.str("status") == "active" }
+        check(sessions.size <= 1) { "存在多份学习记录，请先核对" }
+        sessions.singleOrNull()?.let { return it.getString("id") }
+        if (!create) return null
+        val now = java.time.Instant.now().toString()
+        val id = digest("androidStudy\n$owner\n${course.id}")
+        check(learningScope(base) == course.learningScope) { "身份已变化，请重新打开课程" }
+        val result = json(base, "$path/sessions", "POST", obj("id" to id, "stageId" to course.id,
+            "kind" to "androidStudy", "learnerKey" to owner, "status" to "active",
+            "createdAt" to now, "updatedAt" to now))
+        check(result.str("id") == id) { "请重新读取学习记录" }
+        return id
+    }
+
+    suspend fun readStudy(course: Course): StudyCopy {
+        val session = studySession(course, false) ?: return StudyCopy()
+        val rows = json(course.server, "/api/persistence/runtime/sessions/${segment(session)}/records").items("items")
+        check(learningScope(course.server) == course.learningScope) { "身份已变化，请重新打开课程" }
+        val row = rows.maxByOrNull { it.getLong("seq") } ?: return StudyCopy(session)
+        val payload = row.getJSONObject("payload")
+        val notes = payload.getString("notes")
+        check(payload.getInt("version") == 1 && notes.length <= 40_000) { "服务端笔记格式不兼容" }
+        return StudyCopy(session, row.getLong("seq"), row.getString("sceneId"), notes)
+    }
+
+    suspend fun uploadStudy(course: Course, previous: StudyCopy, scene: String, notes: String) {
+        val session = requireNotNull(studySession(course, true))
+        check(previous.session == null || session == previous.session) { "记录已变化，请重新读取" }
+        check(learningScope(course.server) == course.learningScope) { "身份已变化，请重新打开课程" }
+        val id = UUID.randomUUID().toString()
+        val result = json(course.server, "/api/persistence/runtime/sessions/${segment(session)}/records", "POST",
+            obj("id" to id, "sessionId" to session, "sceneId" to scene, "expectedLastSeq" to previous.seq,
+                "createdAt" to java.time.Instant.now().toString(), "payload" to obj("version" to 1, "notes" to notes)))
+        check(result.str("id") == id) { "未确认写入，请重新读取" }
     }
 
     suspend fun boardProjection(base: String, stageId: String): List<JSONObject>? {
@@ -331,8 +605,121 @@ internal class CourseRepository(private val app: Application) {
         return Grade(response.getInt("score").coerceIn(0, points), response.str("comment"))
     }
 
+    suspend fun projectOpen(course: Course, scene: String) = json(course.server, "/api/pbl/v3", "POST",
+        obj("action" to "open", "stageId" to course.id, "sceneId" to scene))
+
+    suspend fun projectRead(base: String, id: String, file: String? = null) =
+        json(base, "/api/pbl/v3?id=" + segment(id) + (file?.let { "&file=" + segment(it) } ?: ""))
+
+    suspend fun projectCommand(base: String, view: JSONObject, type: String, fields: JSONObject) =
+        json(base, "/api/pbl/v3", "POST", obj("action" to "command", "studyId" to view.getString("id"),
+            "command" to fields.put("id", id()).put("type", type).put("revision", view.getLong("revision"))))
+            .getJSONObject("view")
+
+    suspend fun projectReport(base: String, study: String, generate: Boolean) =
+        json(base, "/api/pbl/v3/report?id=" + segment(study), if (generate) "POST" else "GET")
+
+    suspend fun sandboxFeatures(base: String): JSONObject {
+        val query = request(base, "/api/sandbox/capabilities", "GET")
+            .header("x-openmaic-sandbox", "1").build()
+        return exchange(base, query).getJSONObject("data")
+    }
+
+    suspend fun projectWorkspace(base: String, view: JSONObject): JSONObject {
+        val policy = json(base, "/api/pbl/v3/workspace?id=" + segment(view.getString("id")))
+        check(policy.getString("environmentId") == view.getString("environmentId") &&
+            policy.getLong("revision") == view.getLong("revision")) { "工作区已变化，请刷新项目" }
+        return policy
+    }
+
+    suspend fun projectApplication(base: String, view: JSONObject, action: String): JSONObject {
+        val policy = projectWorkspace(base, view)
+        return json(base, "/api/pbl/v3/application", "POST", obj("studyId" to view.getString("id"),
+            "action" to action, "id" to id(), "environmentId" to policy.getString("environmentId"),
+            "epoch" to policy.getLong("epoch"), "revision" to policy.getLong("revision")))
+    }
+
+    suspend fun legacyUpdate(base: String, body: JSONObject) =
+        json(base, "/api/pbl/v2/task/update", "POST", body).getJSONObject("project")
+
+    suspend fun legacyStream(base: String, evaluate: Boolean, body: JSONObject, event: suspend (JSONObject) -> Unit) =
+        events(base, if (evaluate) "/api/pbl/v2/evaluate" else "/api/pbl/v2/instructor", body, true, event)
+
+    suspend fun legacyProject(course: Course, scene: String, seed: JSONObject, save: JSONObject? = null) =
+        withContext(Dispatchers.IO) {
+            check(offlineAllowed(course.server)) { "请重新连接服务" }
+            val key = digest(JSONArray(listOf(course.id, scene, seed.toString())).toString())
+            val file = AtomicFile(File(folder(course.server), "projects/$key.json"))
+            if (save != null) {
+                writeCache(file, save)
+                save
+            } else if (file.baseFile.exists()) JSONObject(file.readFully().toString(Charsets.UTF_8))
+            else JSONObject(seed.toString())
+        }
+
+    suspend fun workspaceSessions(base: String, stage: String) =
+        json(base, "/api/agent/sessions").items("items").filter { it.str("stageId") == stage }
+
+    suspend fun workspaceSkills(base: String) = json(base, "/api/agent/skills").items("items")
+
+    suspend fun createWorkspace(base: String, stage: String, skill: String): JSONObject {
+        check(editableCourse(base, stage).finished)
+        return json(base, "/api/agent/sessions", "POST",
+            obj("stageId" to stage, "existingCourse" to true, "locale" to "zh-CN").apply {
+                if (skill.isNotBlank()) put("skill", skill)
+            })
+    }
+
+    suspend fun workspaceMessage(base: String, id: String, text: String) {
+        val result = json(base, "/api/agent/sessions/${segment(id)}/messages", "POST", obj("text" to text))
+        check(result.str("id") == id && result.has("message")) { "未确认发送，请刷新会话" }
+    }
+
+    // Read only the durable backlog. Never render tool arguments or reasoning.
+    suspend fun workspaceHistory(base: String, id: String): List<String> {
+        val messages = ArrayDeque<String>()
+        val call = streams.newCall(request(base, "/api/agent/sessions/${segment(id)}/events", "GET")
+            .header("Accept", "text/event-stream").build())
+        call.timeout().timeout(30, TimeUnit.SECONDS)
+        return execute(call) { response ->
+            checkResponse(base, response)
+            val source = requireNotNull(response.body).source()
+            var name = ""
+            var size = 0
+            while (!source.exhausted()) {
+                val line = source.readUtf8LineStrict(MAX_EVENT.toLong())
+                size += line.length + 1
+                check(size <= 8 * MAX_EVENT) { "会话过长，请在网页工作台查看" }
+                if (line.startsWith("event:")) name = line.substringAfter(':').trim()
+                if (!line.startsWith("data:")) continue
+                val event = JSONObject(line.substringAfter(':').trim())
+                if (name == "caught_up") {
+                    check(!event.optBoolean("degraded")) { "历史记录不完整，请刷新" }
+                    return@execute messages.toList()
+                }
+                val data = event.optJSONObject("data") ?: continue
+                val message = data.optJSONObject("message")
+                val text = when {
+                    name == "user_message" -> data.str("text")
+                    name == "message_end" && message?.str("role") == "assistant" ->
+                        message.items("content").filter { it.str("type") == "text" }.joinToString("\n") { it.str("text") }
+                    else -> ""
+                }
+                if (text.isNotBlank()) {
+                    messages.addLast((if (name == "user_message") "我 · " else "助手 · ") + text.take(4000))
+                    if (messages.size > 30) messages.removeFirst()
+                }
+            }
+            throw IOException("历史记录连接提前结束")
+        }
+    }
+
     suspend fun chat(base: String, request: JSONObject, event: suspend (JSONObject) -> Unit) =
-        execute(streams.newCall(request(base, "/api/chat/pi", "POST", singleSend(request.toString().toRequestBody(JSON)))
+        events(base, "/api/chat/pi", request, false, event)
+
+    private suspend fun events(base: String, path: String, request: JSONObject, named: Boolean,
+        event: suspend (JSONObject) -> Unit) =
+        execute(streams.newCall(request(base, path, "POST", singleSend(request.toString().toRequestBody(JSON)))
             .header("Accept", "text/event-stream").build())) { response ->
             checkResponse(base, response)
             val body = response.body ?: throw IOException("课堂讨论服务未返回事件流")
@@ -342,14 +729,19 @@ internal class CourseRepository(private val app: Application) {
             }
             val source = body.source()
             val frame = StringBuilder()
+            var name = ""
             var first = true
             while (!source.exhausted()) {
                 currentCoroutineContext().ensureActive()
                 val raw = source.readUtf8LineStrict(MAX_EVENT.toLong())
                 val line = if (first) raw.removePrefix("\uFEFF") else raw
                 first = false
-                if (line.isEmpty() && frame.isNotEmpty()) {
+                if (named && line.startsWith("event:")) {
+                    name = line.substringAfter(':').trim()
+                } else if (line.isEmpty() && frame.isNotEmpty()) {
                     val data = JSONObject(frame.toString())
+                    if (named) data.put("type", name)
+                    name = ""
                     frame.clear()
                     event(data)
                     if (data.str("type") == "done") return@execute
@@ -428,7 +820,10 @@ internal class CourseRepository(private val app: Application) {
         rememberCookies(base, response)
         if (status in 200..299) return
         val message = runCatching {
-            response.body?.let { JSONObject(readBounded(it.byteStream(), 32_768).toString(Charsets.UTF_8)).str("error") }
+            response.body?.let {
+                val data = JSONObject(readBounded(it.byteStream(), 32_768).toString(Charsets.UTF_8))
+                data.optJSONObject("error")?.str("message") ?: data.str("error")
+            }
         }.getOrNull()
         throw ApiException(status, message?.takeIf(String::isNotBlank) ?: "服务请求失败（HTTP $status）")
     }
@@ -486,6 +881,15 @@ internal class CourseRepository(private val app: Application) {
             .also { owner -> prefs.edit { putString(binding, owner) } }
     }
 
+    // Keep old preferences only for the previously bound visitor. Never guess an unknown owner.
+    fun learningScope(base: String): String {
+        if (base.isBlank()) return base
+        val visitor = cookieValue(base, "anonymous_id")
+        val owner = digest(visitor.orEmpty())
+        val legacy = prefs.getString(key(base, "", "legacy-cache-owner"), null)
+        return if (visitor != null && legacy == owner) base else "$base\nvisitor:$owner"
+    }
+
     private fun folder(base: String): File {
         val root = File(app.filesDir, "courses/${digest(base)}")
         val owner = digest(cookieValue(base, "anonymous_id").orEmpty())
@@ -493,7 +897,7 @@ internal class CourseRepository(private val app: Application) {
     }
     private fun cache(base: String, id: String) = AtomicFile(File(folder(base), "${digest(id)}.json"))
     private fun readCache(file: AtomicFile, base: String): Course? =
-        runCatching { Course(JSONObject(file.readFully().toString(Charsets.UTF_8)), base) }.getOrNull()
+        runCatching { Course(JSONObject(file.readFully().toString(Charsets.UTF_8)), base, learningScope = learningScope(base)) }.getOrNull()
 
     private fun writeCache(file: AtomicFile, document: JSONObject) {
         file.baseFile.parentFile?.mkdirs()
@@ -509,7 +913,7 @@ internal class CourseRepository(private val app: Application) {
 
     private fun key(base: String, id: String, field: String) = "$field:${digest("$base\n$id")}"
     private fun allQuizKeys(base: String, id: String): List<String> {
-        val suffix = ":" + digest("$base\n$id")
+        val suffix = ":" + digest("${learningScope(base)}\n$id")
         return prefs.all.keys.filter { it.startsWith("quiz:") && it.endsWith(suffix) }
     }
     private fun digest(value: String) = MessageDigest.getInstance("SHA-256")
