@@ -67,6 +67,12 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
         onDispose { lifecycle?.removeObserver(observer) }
     }
     LaunchedEffect(scene?.str("id"), model.completed) { replyAudio?.cancel() }
+    LaunchedEffect(model.showExport) {
+        if (model.showExport) {
+            playing = false
+            replyAudio?.cancel()
+        }
+    }
     val mic = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let(model::editDraft)
@@ -80,7 +86,7 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
             when (action.str("type")) {
                 "speech" -> {
                     subtitle = action.str("text")
-                    if (model.mute || !audio.play(course, action, model.speed)) {
+                    if (model.mute || !audio.play(course, action, model.speed, model.voice)) {
                         if (!model.mute && !audioIssue) {
                             model.notice = "没有可用的朗读音频，已显示讲解字幕"
                             audioIssue = true
@@ -123,14 +129,19 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
             if (immersive) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Text(scene?.str("title") ?: course.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    TextButton({ immersive = false }) { Text("退出沉浸") }
+                    TextButton({ immersive = false }) { Text(uiText(R.string.ui_exit_focus)) }
                 }
             }
             if (!immersive) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("课堂", "笔记", "讨论", "目录").forEach { name ->
-                        FilterChip(model.tab == name, { model.tab = name }, { Text(name, maxLines = 1) },
+                        FilterChip(model.tab == name, { model.tab = name }, { Text(uiText(when (name) {
+                            "课堂" -> R.string.ui_class
+                            "笔记" -> R.string.ui_notes
+                            "讨论" -> R.string.ui_chat
+                            else -> R.string.ui_index
+                        }), maxLines = 1) },
                             modifier = Modifier.weight(1f))
                     }
                 }
@@ -145,8 +156,8 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
                             scene == null -> {
                                 Surface(shape = CardShape, color = MaterialTheme.colorScheme.surface) {
                                     Column(Modifier.fillMaxWidth().padding(18.dp)) {
-                                        Text("课堂内容正在准备")
-                                        TextButton(model::reloadCourse, enabled = !model.busy) { Text("刷新场景") }
+                                        Text(uiText(R.string.ui_preparing_the_classroom))
+                                        TextButton(model::reloadCourse, enabled = !model.busy) { Text(uiText(R.string.ui_refresh_scenes)) }
                                     }
                                 }
                             }
@@ -157,8 +168,8 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
                                         model.notice = it
                                     }
                                     "quiz" -> QuizContent(course, scene, model)
-                                    "pbl" -> PblPreview(course, scene)
-                                    else -> Text("当前版本暂不支持此场景格式")
+                                    "pbl" -> PblPreview(course, scene, model)
+                                    else -> Text(uiText(R.string.ui_this_scene_format_is_unavailable))
                                 }
                                 if (actions.isNotEmpty()) {
                                     PlaybackControls(playing, cursor, actions.size, model, togglePlayback) {
@@ -199,7 +210,7 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
                                 replyAudio?.cancel()
                                 replyAudio = scope.launch {
                                     playing = false
-                                    if (!audio.play(course, obj("text" to message), model.speed)) model.notice = "设备语音朗读不可用"
+                                    if (!audio.play(course, obj("text" to message), model.speed, model.voice)) model.notice = "设备语音朗读不可用"
                                 }
                             }
                             "目录" -> Contents(model, course)
@@ -211,12 +222,12 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { model.goTo(model.page - 1) }, enabled = model.page > 0, modifier = Modifier.weight(1f)) {
-                        Text("‹  上一页")
+                        Text(uiText(R.string.ui_previous))
                     }
                     Text("${model.page + 1} / ${course.scenes.size}", style = MaterialTheme.typography.labelMedium)
                     Button(onClick = { if (!course.finished && model.page == course.scenes.lastIndex) model.reloadCourse()
                         else model.goTo(model.page + 1) }, modifier = Modifier.weight(1f)) {
-                        Text(if (model.page != course.scenes.lastIndex) "下一页  ›" else if (course.finished) "完成课堂" else "刷新场景")
+                        Text(if (model.page != course.scenes.lastIndex) uiText(R.string.ui_next_alt) else if (course.finished) uiText(R.string.ui_finish) else uiText(R.string.ui_refresh_scenes))
                     }
                 }
             }
@@ -229,11 +240,12 @@ internal fun ClassroomScreen(model: ClassroomViewModel, course: Course) {
 private fun ClassroomHeader(model: ClassroomViewModel, course: Course, immersive: () -> Unit) {
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp, top = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        TextButton(model::close) { Text("‹ 课程") }
+        TextButton(model::close) { Text(uiText(R.string.ui_courses)) }
         Text(course.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-        TextButton({ model.changeBoard(true) }) { Text("白板") }
-        TextButton(immersive) { Text("沉浸") }
+        TextButton({ model.showExport = true }, enabled = course.scenes.isNotEmpty() && !model.busy) { Text(uiText(R.string.ui_export)) }
+        TextButton({ model.changeBoard(true) }) { Text(uiText(R.string.ui_board)) }
+        TextButton(immersive) { Text(uiText(R.string.ui_focus)) }
     }
 }
 
@@ -252,18 +264,18 @@ private fun PlaybackControls(playing: Boolean, cursor: Int, total: Int, model: C
     var speedMenu by remember { mutableStateOf(false) }
     Surface(shape = RoundedCornerShape(15.dp), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(toggle) { Text(if (playing) "Ⅱ 暂停" else "▶ 讲解") }
-            TextButton(onClick = replay, enabled = playing || cursor > 0) { Text("重置") }
+            TextButton(toggle) { Text(if (playing) uiText(R.string.ui_pause) else uiText(R.string.ui_play)) }
+            TextButton(onClick = replay, enabled = playing || cursor > 0) { Text(uiText(R.string.ui_reset)) }
             Spacer(Modifier.weight(1f))
             Box {
                 TextButton({ speedMenu = true }) { Text("${model.speed}×") }
                 DropdownMenu(speedMenu, { speedMenu = false }) {
-                    listOf(.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
+                    playbackRates.forEach { speed ->
                         DropdownMenuItem({ Text("${speed}×") }, { model.speed = speed; speedMenu = false })
                     }
                 }
             }
-            TextButton({ model.mute = !model.mute }) { Text(if (model.mute) "取消静音" else "静音") }
+            TextButton({ model.mute = !model.mute }) { Text(if (model.mute) uiText(R.string.ui_unmute) else uiText(R.string.ui_mute)) }
         }
     }
     if (cursor in 1 until total) LinearProgressIndicator(progress = { cursor.toFloat() / total }, Modifier.fillMaxWidth())
@@ -292,10 +304,11 @@ private fun Participants(agents: List<JSONObject>) {
 @Composable
 private fun Notes(model: ClassroomViewModel) {
     Column(Modifier.fillMaxSize().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("课堂笔记", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Text(uiText(R.string.ui_class_notes), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         OutlinedTextField(model.notes, { model.editNotes(it.take(40_000)) }, Modifier.fillMaxWidth().weight(1f),
-            placeholder = { Text("记录你的理解、问题或课后计划…") }, shape = CardShape)
-        Text("自动保存在此设备", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            placeholder = { Text(uiText(R.string.ui_write_down_ideas_questions_or_plans)) }, shape = CardShape)
+        StudySync(model)
+        Text(uiText(R.string.ui_saved_automatically_on_this_device), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -306,12 +319,12 @@ private fun Discussion(model: ClassroomViewModel, course: Course, speak: () -> U
         if (model.chat.isNotEmpty()) state.scrollToItem(model.chat.lastIndex)
     }
     Column(Modifier.fillMaxSize().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        Text("课堂讨论", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        Text(uiText(R.string.ui_discussion), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         if (model.chat.isEmpty()) {
             Surface(Modifier.weight(1f).fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceVariant, shape = CardShape) {
                 Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("向老师或同学提问", fontWeight = FontWeight.SemiBold)
-                    Text("课堂智能体会结合当前场景回答，也可以邀请他们围绕一个问题讨论。",
+                    Text(uiText(R.string.ui_ask_a_teacher_or_classmate), fontWeight = FontWeight.SemiBold)
+                    Text(uiText(R.string.ui_ask_about_this_scene_or_invite_the_class_to_d),
                         color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                 }
             }
@@ -325,7 +338,7 @@ private fun Discussion(model: ClassroomViewModel, course: Course, speak: () -> U
                             Column(Modifier.padding(11.dp)) {
                                 Text(line.name, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
                                 Text(line.text.ifBlank { "…" }, style = MaterialTheme.typography.bodyMedium)
-                                if (!user && line.text.isNotBlank()) TextButton({ read(line.text) }, contentPadding = PaddingValues(0.dp)) { Text("朗读") }
+                                if (!user && line.text.isNotBlank()) TextButton({ read(line.text) }, contentPadding = PaddingValues(0.dp)) { Text(uiText(R.string.ui_read_aloud)) }
                             }
                         }
                     }
@@ -341,16 +354,16 @@ private fun Discussion(model: ClassroomViewModel, course: Course, speak: () -> U
             }
         }
         OutlinedTextField(model.draft, { model.editDraft(it.take(6_000)) }, Modifier.fillMaxWidth(),
-            placeholder = { Text("对当前课堂提问…") }, maxLines = 3, shape = RoundedCornerShape(15.dp))
+            placeholder = { Text(uiText(R.string.ui_ask_about_this_class)) }, maxLines = 3, shape = RoundedCornerShape(15.dp))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(speak, enabled = !model.asking) { Text("语音") }
-            TextButton({ model.ask(discussion = true) }, enabled = model.draft.isNotBlank() && !model.asking) { Text("发起讨论") }
+            TextButton(speak, enabled = !model.asking) { Text(uiText(R.string.ui_voice)) }
+            TextButton({ model.ask(discussion = true) }, enabled = model.draft.isNotBlank() && !model.asking) { Text(uiText(R.string.ui_discuss)) }
             Spacer(Modifier.weight(1f))
-            if (model.asking) OutlinedButton(model::stopChat) { Text("停止") }
-            else Button(onClick = { model.ask() }, enabled = model.draft.isNotBlank()) { Text("发送") }
+            if (model.asking) OutlinedButton(model::stopChat) { Text(uiText(R.string.ui_stop)) }
+            else Button(onClick = { model.ask() }, enabled = model.draft.isNotBlank()) { Text(uiText(R.string.ui_send)) }
         }
         if (course.server.isBlank() && model.server.isBlank()) {
-            Text("连接 OpenMAIC 服务以使用实时问答", style = MaterialTheme.typography.bodySmall)
+            Text(uiText(R.string.ui_connect_to_openmaic_for_live_questions), style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -358,7 +371,7 @@ private fun Discussion(model: ClassroomViewModel, course: Course, speak: () -> U
 @Composable
 private fun Contents(model: ClassroomViewModel, course: Course) {
     LazyColumn(Modifier.fillMaxSize().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        item { Text("课程目录", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
+        item { Text(uiText(R.string.ui_contents), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
         items(course.scenes.size) { index ->
             val item = course.scenes[index]
             Surface(Modifier.fillMaxWidth().clickable { model.goTo(index) }, shape = RoundedCornerShape(14.dp),
@@ -370,7 +383,7 @@ private fun Contents(model: ClassroomViewModel, course: Course) {
                 }
             }
         }
-        if (!course.finished) item { TextButton(model::reloadCourse) { Text("刷新场景") } }
+        if (!course.finished) item { TextButton(model::reloadCourse) { Text(uiText(R.string.ui_refresh_scenes)) } }
     }
 }
 
@@ -384,32 +397,40 @@ private fun CompletionCard(model: ClassroomViewModel, course: Course) {
         .sumOf { it.optInt("points", 1).coerceAtLeast(1) }
     Surface(shape = CardShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("课堂完成", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Text(uiText(R.string.ui_class_complete), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
             Text(course.title, style = MaterialTheme.typography.titleMedium)
-            Text("浏览了课堂 · 共 ${course.scenes.size} 个场景")
+            Text(uiCount(R.plurals.ui_viewed_1_d_scenes, course.scenes.size, course.scenes.size))
             if (possible > 0) Text(when {
                 attempts.any { it.submitting } -> "测验正在评分"
                 results.isEmpty() -> "测验尚未提交"
                 else -> "已评分 ${points} / ${possible} 分"
             })
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton({ model.goTo(0) }) { Text("回看") }
-                Button(model::close) { Text("返回课程库") }
+                OutlinedButton({ model.goTo(0) }) { Text(uiText(R.string.ui_review)) }
+                Button(model::close) { Text(uiText(R.string.ui_back_to_library)) }
             }
         }
     }
 }
 
 @Composable
-private fun PblPreview(course: Course, scene: JSONObject) {
+private fun PblPreview(course: Course, scene: JSONObject, model: ClassroomViewModel) {
     val content = scene.optJSONObject("content") ?: JSONObject()
-    val project = content.optJSONObject("project") ?: content
+    val modern = content.optJSONObject("projectV3") != null
+    val legacy = content.optJSONObject("projectV2")
+    val project = legacy ?: content.optJSONObject("project") ?: content.optJSONObject("projectConfig") ?: content
     Surface(shape = CardShape, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(project.str("title", scene.str("title")), fontWeight = FontWeight.Bold)
             project.str("description", project.str("brief")).takeIf(String::isNotBlank)?.let { Text(it) }
             project.items("milestones").forEach { Text("• " + it.str("title", it.str("name"))) }
-            if (!course.guide) Text("完整的项目工作区将在第 5 期提供。", style = MaterialTheme.typography.bodyMedium)
+            if (!course.guide && (modern || legacy != null)) {
+                Text(if (modern) uiText(R.string.ui_progress_saved_on_the_server) else uiText(R.string.ui_legacy_project_progress_saved_locally))
+                Button({ model.openProject(course, scene) }, enabled = !model.busy) { Text(uiText(R.string.ui_open_project)) }
+            }
+            model.project?.takeIf { it.course === course && it.scene == scene.str("id") }?.let {
+                ProjectDialog(model, it)
+            }
         }
     }
 }
@@ -425,7 +446,7 @@ private fun QuizContent(course: Course, scene: JSONObject, model: ClassroomViewM
     val reviewed = results != null
     fun update(key: String, value: Any) = model.editQuizAnswer(course, id, key, value)
     if (questions.isEmpty()) {
-        Text("当前场景暂无题目")
+        Text(uiText(R.string.ui_no_questions_in_this_scene))
         return
     }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -438,12 +459,16 @@ private fun QuizContent(course: Course, scene: JSONObject, model: ClassroomViewM
                 Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text("${index + 1}. ${plainText(question.str("question"))}",
                         fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.titleSmall)
-                    Text("$points 分 · " + when (type) { "multiple" -> "多选"; "short_answer" -> "简答"; else -> "单选" },
+                    Text(uiText(when (type) {
+                        "multiple" -> R.string.ui_1_d_pts_multiple_choice
+                        "short_answer" -> R.string.ui_1_d_pts_short_answer
+                        else -> R.string.ui_1_d_pts_single_choice
+                    }, points),
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     if (type == "short_answer") {
                         OutlinedTextField(answers.str(questionId), { update(questionId, it.take(5_000)) },
                             modifier = Modifier.fillMaxWidth(), enabled = !reviewed && !submitting,
-                            label = { Text("回答") }, minLines = 2)
+                            label = { Text(uiText(R.string.ui_answer)) }, minLines = 2)
                     } else {
                         val selected = answers.optJSONArray(questionId).strings()
                         question.items("options").forEach { option ->
@@ -469,7 +494,7 @@ private fun QuizContent(course: Course, scene: JSONObject, model: ClassroomViewM
                         val expectedText = expected.map { value ->
                             question.items("options").firstOrNull { it.str("value") == value }?.str("label", value) ?: value
                         }.joinToString("、")
-                        if (expectedText.isNotBlank()) Text("参考答案 · ${plainText(expectedText)}", style = MaterialTheme.typography.bodySmall)
+                        if (expectedText.isNotBlank()) Text(uiText(R.string.ui_answer_key_1_s, plainText(expectedText)), style = MaterialTheme.typography.bodySmall)
                         listOf(result.str("aiComment"), question.str("analysis")).filter(String::isNotBlank).forEach {
                             Text(plainText(it), style = MaterialTheme.typography.bodySmall)
                         }
@@ -479,15 +504,15 @@ private fun QuizContent(course: Course, scene: JSONObject, model: ClassroomViewM
         }
         if (reviewed) {
             val marked = results.objects().filterNot { it.isNull("earned") }
-            Text("本次成绩 · ${marked.sumOf { it.optInt("earned") }} / ${questions.sumOf { it.optInt("points", 1).coerceAtLeast(1) }} 分",
+            Text(uiText(R.string.ui_score_1_d_2_d, marked.sumOf { it.optInt("earned") }, questions.sumOf { it.optInt("points", 1).coerceAtLeast(1) }),
                 fontWeight = FontWeight.Bold)
-            if (marked.size < questions.size) Text("含待自评题目", style = MaterialTheme.typography.bodySmall)
-            OutlinedButton({ model.resetQuiz(course, id) }) { Text("重新作答") }
+            if (marked.size < questions.size) Text(uiText(R.string.ui_some_questions_need_self_assessment), style = MaterialTheme.typography.bodySmall)
+            OutlinedButton({ model.resetQuiz(course, id) }) { Text(uiText(R.string.ui_try_again)) }
         } else {
             Button(
                 enabled = attempt.allAnswered(questions) && !submitting,
                 onClick = { model.submitQuiz(course, id, questions) },
-            ) { Text(if (submitting) "正在评分…" else "提交测验") }
+            ) { Text(if (submitting) uiText(R.string.ui_grading) else uiText(R.string.ui_submit_quiz)) }
         }
     }
 }
@@ -495,10 +520,10 @@ private fun QuizContent(course: Course, scene: JSONObject, model: ClassroomViewM
 @Composable
 private fun WhiteboardDialog(model: ClassroomViewModel, course: Course) {
     val content = model.board
-    AlertDialog(onDismissRequest = { model.changeBoard(false) }, title = { Text("课堂白板") },
+    AlertDialog(onDismissRequest = { model.changeBoard(false) }, title = { Text(uiText(R.string.ui_whiteboard)) },
         text = {
-            if (content.isEmpty()) Text("老师写下的推导、图表或示例会显示在这里。")
+            if (content.isEmpty()) Text(uiText(R.string.ui_explanations_charts_and_examples_will_appear))
             else WhiteboardContent(content, course, model.repo)
         },
-        confirmButton = { TextButton({ model.changeBoard(false) }) { Text("关闭") } })
+        confirmButton = { TextButton({ model.changeBoard(false) }) { Text(uiText(R.string.ui_close)) } })
 }

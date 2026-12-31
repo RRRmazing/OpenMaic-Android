@@ -24,12 +24,22 @@ import java.io.IOException
 
 internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
     val repo = CourseRepository(app)
+    private val archive = CourseArchive(app, repo)
+    var localCourses by mutableStateOf<List<LocalCourse>>(emptyList())
+        private set
+    var showExport by mutableStateOf(false)
+    var exportKind by mutableStateOf(ExportKind.SCRIPT)
+    var savedExport by mutableStateOf<Pair<ExportKind, Uri>?>(null)
+    var exportError by mutableStateOf("")
+    private var exporting: Job? = null
     var server by mutableStateOf(repo.server)
         private set
     var dark by mutableStateOf(repo.darkMode())
         private set
     var settings by mutableStateOf(false)
     var course by mutableStateOf<Course?>(null)
+        private set
+    var editor by mutableStateOf<CourseEditor?>(null)
         private set
     var page by mutableIntStateOf(0)
         private set
@@ -40,12 +50,33 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var cards by mutableStateOf<List<CourseCard>>(emptyList())
         private set
+    var folders by mutableStateOf<List<CourseFolder>?>(null)
+        private set
+    var folderFilter by mutableStateOf<String?>(null)
+    var search by mutableStateOf("")
+    var folderDialog by mutableStateOf<FolderDialog?>(null)
+        private set
+    var folderError by mutableStateOf("")
+        private set
+
+    fun showFolderDialog(value: FolderDialog?) {
+        folderError = ""
+        folderDialog = value
+    }
+
+    private fun resetFolders() {
+        folders = null
+        folderFilter = null
+        showFolderDialog(null)
+    }
     var runs by mutableStateOf<List<Run>>(emptyList())
         private set
     var run by mutableStateOf<Run?>(null)
         private set
     var showRun by mutableStateOf(false)
     var attachments by mutableStateOf<List<Attachment>>(emptyList())
+        private set
+    var materials by mutableStateOf<Materials?>(null)
         private set
     var title by mutableStateOf("")
     var interactive by mutableStateOf(false)
@@ -70,8 +101,52 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
     var boardOpen by mutableStateOf(false)
     var remoteEffect by mutableStateOf<JSONObject?>(null)
         private set
-    var mute by mutableStateOf(false)
-    var speed by mutableFloatStateOf(1f)
+    var englishSettings by mutableStateOf(repo.englishSettings())
+        private set
+
+    fun changeSettingsLanguage(english: Boolean) {
+        englishSettings = english
+        repo.saveEnglishSettings(english)
+    }
+
+    var voice by mutableStateOf(repo.voicePreferences())
+        private set
+    var mute by mutableStateOf(voice.mute)
+    var speed by mutableFloatStateOf(voice.speed)
+    var serviceSettings by mutableStateOf<ServiceSettings?>(null)
+        private set
+    var serviceError by mutableIntStateOf(0)
+        private set
+
+    fun updateVoice(value: VoicePreferences) {
+        voice = value
+        repo.saveVoice(value)
+        mute = value.mute
+        speed = value.speed
+    }
+
+    fun loadModels(change: JSONObject? = null) = work {
+        val base = server
+        serviceError = 0
+        serviceSettings = null
+        try {
+            val result = librarySync.withLock { repo.modelSettings(base, change) }
+            if (server == base && settings) serviceSettings = result
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (server != base) return@work
+            serviceError = when ((e as? ApiException)?.status) {
+                401, 403 -> {
+                    clearUnauthorizedState(base)
+                    R.string.denied_model
+                }
+                404 -> R.string.missing_model
+                409 -> R.string.conflict_model
+                else -> R.string.retry_model
+            }
+        }
+    }
 
     private var chatWork: Job? = null
     private var poll: Job? = null
@@ -88,6 +163,7 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
     private var boardRevision = 0
 
     init {
+        viewModelScope.launch { localCourses = withContext(Dispatchers.IO) { archive.list() } }
         val savedServer = server
         viewModelScope.launch {
             try {
@@ -107,6 +183,7 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
 
     fun connect(address: String, code: String) = work {
         connectionError = ""
+        val previousScope = repo.learningScope(server)
         val (base, version) = try {
             val endpoint = repo.normalize(address)
             endpoint to librarySync.withLock { repo.connect(endpoint, code) }
@@ -116,13 +193,17 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
             connectionError = errorMessage(e)
             return@work
         }
-        if (server != base) {
+        if (server != base || previousScope != repo.learningScope(base)) {
+            materials = null
+            outlineDraft = null
             stopChat()
             poll?.cancel()
             run = null
             showRun = false
             attachments = emptyList()
             cards = emptyList()
+            resetFolders()
+            search = ""
             runs = emptyList()
             if (course?.guide == true) {
                 chat = repo.chatHistory(requireNotNull(course), base)
@@ -131,6 +212,7 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         repo.saveServer(base)
+        serviceSettings = null
         server = base
         settings = false
         syncLibrary(base, restoreTask = true)
@@ -147,9 +229,21 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
             val nextCards = repo.library(base)
             if (server != base) return@withLock
             cards = nextCards
+            // Older servers can serve the course list without the folder API.
+            try {
+                val updated = repo.folders(base)
+                folders = updated
+                if (!folderFilter.isNullOrEmpty() && updated.none { it.id == folderFilter }) folderFilter = null
+            } catch (e: IOException) {
+                if (e is ApiException && e.status in listOf(401, 403)) throw e
+                resetFolders()
+            } catch (_: org.json.JSONException) {
+                resetFolders()
+            }
         } catch (e: IOException) {
             if (server != base) return@withLock
             if (CourseRepository.canUseCache(e)) {
+                resetFolders()
                 cards = repo.cachedLibrary(base)
             } else if (e is ApiException && e.status in listOf(401, 403)) {
                 clearUnauthorizedState(base)
@@ -174,13 +268,120 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun clearUnauthorizedState(base: String) {
+        closeWorkspace()
+        serviceSettings = null
+        if (project != null) close()
+        materials = null
+        outlineDraft = null
+        rewriteJob?.cancel()
+        editor = null
         cards = emptyList()
+        resetFolders()
+        search = ""
         runs = emptyList()
         run = null
         showRun = false
         attachments = emptyList()
         repo.markAccessDenied(base)
         if (poll != currentCoroutineContext()[Job]) poll?.cancel()
+    }
+
+    fun openMaterials(rewrite: Rewrite? = null) {
+        if (busy) return
+        if (server.isBlank()) {
+            openSettings()
+            return
+        }
+        materials = Materials(rewrite)
+        listMaterials()
+    }
+
+    fun closeMaterials() { if (!busy) materials = null }
+
+    private fun materialWork(task: suspend Materials.() -> Unit) {
+        val state = materials ?: return
+        val base = server
+        whenConnected {
+            state.error = ""
+            state.message = ""
+            try {
+                state.task()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e is ApiException && e.status in listOf(401, 403)) {
+                    clearUnauthorizedState(base)
+                    notice = errorMessage(e)
+                } else state.error = if (e is ApiException && e.status == 404)
+                    "资料不存在或服务未启用知识库，请刷新或检查服务配置。" else errorMessage(e)
+            }
+        }
+    }
+
+    fun listMaterials(folderId: String? = null, more: Boolean = false) = materialWork {
+        if (!more) {
+            folder = folderId ?: folder
+            filter = query.trim()
+            page = page.copy(files = emptyList(), next = "")
+        }
+        load(repo, server, more)
+    }
+
+    fun inspectMaterial(file: MaterialFile) = materialWork {
+        selected = file
+        detail = null
+        detail = repo.extraction(server, file.id)
+    }
+
+    fun useMaterial(file: MaterialFile) = materialWork {
+        val editing = rewrite
+        if (editing == null) {
+            require(attachments.none { it.id == file.id }) { "本次生成已添加此资料" }
+            require(attachments.size < MAX_ATTACHMENTS) { "每次生成最多添加 $MAX_ATTACHMENTS 个文件" }
+            // Library 'done' also covers agent-only results, which generation rejects.
+            require(detail?.str("status") == "ready") { "仅支持已完成经典提取的资料，请刷新详情或从首页添加原件。" }
+            attachments = attachments + Attachment(file.id, file.name)
+        } else {
+            require(file.text)
+            val excerpt = repo.original(server, file.id)
+            if (materials !== this || editor?.rewrite !== editing) return@materialWork
+            editing.reference = "@${file.name}\n$excerpt"
+            editing.result = ""
+        }
+        materials = null
+    }
+
+    fun saveOriginal(file: MaterialFile, uri: Uri) = materialWork {
+        repo.original(server, file.id, uri)
+        message = "原件已保存"
+    }
+
+    fun updateMaterials(action: MaterialAction? = null, value: String = "", upload: Uri? = null) = materialWork {
+        if (upload != null) {
+            // Classic uploads remain available both in the library and to generation runs.
+            repo.upload(server, upload)
+            folder = ""
+            filter = ""
+            query = ""
+            message = "已上传到未归档"
+        } else {
+            val change = requireNotNull(action)
+            repo.changeMaterial(server, change, value)
+            when (change.type) {
+                MaterialOp.FOLDER_DELETE -> folder = ""
+                MaterialOp.DELETE -> attachments = attachments.filterNot { it.id == change.id }
+                MaterialOp.RENAME -> attachments = attachments.map {
+                    if (it.id == change.id) it.copy(name = value.trim()) else it
+                }
+                else -> Unit
+            }
+            message = change.type.label + " · 已提交"
+        }
+        this.action = null
+        selected = null
+        detail = null
+        page = page.copy(files = emptyList(), next = "")
+        load(repo, server)
     }
 
     fun uploadAll(uris: List<Uri>) {
@@ -239,8 +440,26 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
         observeRun(value.id)
     }
 
-    fun confirm(outlines: JSONArray?) = runCommand { value ->
-        repo.confirm(server, value, outlines)
+    private var outlineDraft: OutlineDraft? = null
+
+    fun outlineFor(value: Run): OutlineDraft {
+        val revision = value.outline?.optInt("revision") ?: -1
+        return outlineDraft?.takeIf { it.runId == value.id && it.revision == revision }
+            ?: OutlineDraft(value.id, revision, value.outline?.items("outlines").orEmpty()).also { outlineDraft = it }
+    }
+
+    fun confirm(draft: OutlineDraft) = runCommand { value ->
+        check(value.id == draft.runId && value.outline?.optInt("revision") == draft.revision &&
+            value.state == "awaiting_outline_confirmation") { "大纲已变化，请重新查看" }
+        try {
+            repo.confirm(server, value, draft.payload())
+        } catch (e: ApiException) {
+            if (e.status != 409) throw e
+            runActionError = "大纲或任务状态已变化，请核对最新内容后再确认"
+            observeRun(value.id)
+            return@runCommand
+        }
+        outlineDraft = null
         observeRun(value.id)
     }
 
@@ -319,6 +538,257 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    var workspace by mutableStateOf<Workspace?>(null)
+        private set
+
+    fun closeWorkspace() { workspace = null }
+
+    fun openWorkspace(card: CourseCard) {
+        val state = Workspace(card, server, repo.learningScope(server))
+        workspace = state
+        workspaceAction(state, "list")
+    }
+
+    fun workspaceAction(state: Workspace, action: String) = work {
+        if (workspace !== state) return@work
+        state.message = ""
+        val base = state.base
+        try {
+            check(base == server && state.scope == repo.learningScope(base)) { "身份已变化，请重新连接" }
+            when (action) {
+                "list" -> {
+                    state.available = false
+                    state.sessions = repo.workspaceSessions(base, state.card.id)
+                    state.available = true
+                    state.skills = repo.workspaceSkills(base)
+                }
+                "create" -> {
+                    val session = repo.createWorkspace(base, state.card.id, state.skill)
+                    check(session.str("stageId") == state.card.id && session.str("id").isNotBlank())
+                    state.sessions = listOf(session) + state.sessions
+                    state.select(session)
+                    state.message = "已建立会话"
+                }
+                "history" -> state.history = repo.workspaceHistory(base, state.selected)
+                "send" -> {
+                    val text = state.input.trim()
+                    check(text.isNotEmpty())
+                    repo.workspaceMessage(base, state.selected, text)
+                    state.input = ""
+                    state.message = "服务端已接收，请稍后刷新记录"
+                }
+            }
+            if (state.scope != repo.learningScope(base)) closeWorkspace()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (state.scope != repo.learningScope(base)) {
+                closeWorkspace()
+                throw IOException("身份已变化，请重新连接")
+            }
+            if (e is ApiException && e.status in listOf(401, 403)) {
+                closeWorkspace()
+                clearUnauthorizedState(base)
+                throw e
+            }
+            state.message = if (e is ApiException && e.status == 404) "工作台未启用或会话不可用"
+                else errorMessage(e)
+        }
+    }
+
+    fun editCourse(id: String) = work {
+        check(runs.none { it.stageId == id && it.state !in listOf("completed", "ended") }) {
+            "生成任务尚未结束，暂不可编辑"
+        }
+        try {
+            librarySync.withLock {
+                val loaded = repo.editableCourse(server, id)
+                editor = CourseEditor(loaded).also {
+                    it.localDraft = repo.editorSnapshot(loaded, "draft")
+                    it.previous = repo.editorSnapshot(loaded, "previous")
+                }
+            }
+        } catch (e: ApiException) {
+            editorAccessError(id, e)
+            throw e
+        }
+    }
+
+    private suspend fun editorAccessError(id: String, error: ApiException) {
+        when (error.status) {
+            401 -> clearUnauthorizedState(server)
+            403, 404 -> {
+                editor = null
+                cards = cards.filterNot { it.id == id }
+                repo.discardCachedCourse(server, id)
+            }
+        }
+    }
+
+    fun leaveEditor(keep: Boolean = false) = work {
+        val current = editor ?: return@work
+        try {
+            repo.keepDraft(current.source, if (keep) current.history.snapshot() else null)
+            editor = null
+            if (keep) notice = "草稿已保存在本机"
+        } catch (e: IOException) {
+            current.error = "草稿存储失败，请重试"
+        }
+    }
+
+    private var rewriteJob: Job? = null
+
+    fun cancelRewrite() {
+        rewriteJob?.cancel()
+        editor?.rewrite = null
+    }
+
+    fun suggestEdit() {
+        val current = editor ?: return
+        val request = current.rewrite ?: return
+        if (request.loading || request.instruction.isBlank()) return
+        request.loading = true
+        request.error = ""
+        request.result = ""
+        rewriteJob = viewModelScope.launch {
+            try {
+                val result = StringBuilder()
+                repo.chat(current.source.server, request.body(current)) { frame ->
+                    val data = frame.optJSONObject("data")
+                    when (frame.str("type")) {
+                        "text_delta" -> {
+                            result.append(data?.optString("content").orEmpty())
+                            check(result.length <= 12_000) { "建议过长，请缩小修改范围" }
+                        }
+                        "error" -> throw IOException(data?.str("message", "生成失败"))
+                    }
+                }
+                check(result.isNotBlank()) { "没有收到可用文本，请修改要求后重试" }
+                if (editor === current && current.rewrite === request) request.result = result.toString().trim()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e is ApiException && e.status == 401) {
+                    notice = errorMessage(e)
+                    clearUnauthorizedState(current.source.server)
+                } else request.error = errorMessage(e)
+            } finally {
+                request.loading = false
+            }
+        }
+    }
+
+    fun sharing(change: Boolean? = null) = work {
+        val current = editor ?: return@work
+        val state = current.sharing ?: ShareState().also { current.sharing = it }
+        state.error = ""
+        state.published = null
+        try {
+            if (change != null) {
+                check(!current.dirty || !change) { "请先保存当前修改" }
+                repo.publish(current.source, change)
+            }
+            state.published = repo.isPublic(current.source)
+            if (change != null && state.published != change) state.error = "服务状态未更新，请刷新核对"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            when {
+                e.message == "login_required" -> state.error = "匿名访客不能发布，请使用已登录且有发布权限的服务身份。"
+                e.message == "forbidden" -> state.error = "当前身份没有课程发布权限。"
+                e is ApiException && e.status == 401 -> {
+                    clearUnauthorizedState(current.source.server)
+                    throw e
+                }
+                else -> state.error = errorMessage(e)
+            }
+        }
+    }
+
+    fun saveEditor() = work {
+        val draft = editor ?: return@work
+        if (!draft.dirty) return@work
+        draft.error = ""
+        draft.showValidation = true
+        draft.pages.forEachIndexed { index, page ->
+            if (page.problem() != null) {
+                draft.index = index
+                return@work
+            }
+        }
+        try {
+            val document = withContext(Dispatchers.Default) { draft.document() }
+            librarySync.withLock {
+                if (editor !== draft) return@work
+                repo.saveEdits(draft.source, document, draft.history.snapshot(original = true))
+            }
+            editor = null
+            notice = "课程已保存"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is ApiException) editorAccessError(draft.source.id, e)
+            if (editor == null) throw e
+            draft.error = if (e is ApiException && e.status in listOf(409, 412))
+                "课程已更新，未覆盖其他修改。请复制要保留的内容，再退出并重新打开课程。" else errorMessage(e)
+        }
+    }
+
+    fun importCourse(uri: Uri) = work {
+        val selected = withContext(Dispatchers.IO) { archive.importFile(uri) }
+        localCourses = withContext(Dispatchers.IO) { archive.list() }
+        enterCourse(selected)
+        notice = "已导入本机课程"
+    }
+
+    fun openLocal(local: LocalCourse) = work {
+        enterCourse(withContext(Dispatchers.IO) { archive.read(local.file, local.id) })
+    }
+
+    fun removeLocal(local: LocalCourse) = work {
+        clearAttempts("", local.id)
+        localCourses = withContext(Dispatchers.IO) {
+            check(local.file.delete()) { "无法移除本机课堂包" }
+            repo.clearLearningData("", local.id)
+            archive.list()
+        }
+    }
+
+    fun cancelExport() { exporting?.cancel() }
+
+    fun exportCourse(current: Course, uri: Uri?) = work {
+        if (course !== current) return@work
+        val kind = exportKind
+        exportError = ""
+        savedExport = null
+        exporting = currentCoroutineContext()[Job]
+        try {
+            if (uri == null) {
+                require(kind == ExportKind.ARCHIVE)
+                val copy = withContext(Dispatchers.IO) { archive.download(current) }
+                repo.savePage(copy, page)
+                repo.saveNotes(copy, notes)
+                localCourses = withContext(Dispatchers.IO) { archive.list() }
+                showExport = false
+                notice = "已保存离线副本，可从首页打开"
+            } else {
+                withContext(Dispatchers.IO) { archive.export(getApplication(), current, kind, uri) }
+                savedExport = kind to uri
+            }
+        } catch (e: CancellationException) {
+            exportError = "已取消导出，请检查目标位置是否存在空文件"
+            throw e
+        } catch (e: Exception) {
+            if (e is ApiException && e.status in listOf(401, 403)) {
+                close()
+                clearUnauthorizedState(current.server)
+                notice = "资源访问已被拒绝，请重新连接服务"
+            } else exportError = errorMessage(e)
+        } finally {
+            exporting = null
+        }
+    }
+
     fun open(id: String) = work {
         val selected = try {
             repo.course(server, id)
@@ -329,6 +799,12 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
             }
             throw e
         }
+        enterCourse(selected)
+    }
+
+    private fun enterCourse(selected: Course) {
+        savedExport = null
+        exportError = ""
         course = selected
         page = repo.page(selected).coerceIn(0, (selected.scenes.size - 1).coerceAtLeast(0))
         notes = repo.notes(selected)
@@ -379,12 +855,38 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
         repo.savePage(refreshed, page)
     }
 
+    var project by mutableStateOf<ProjectSession?>(null)
+        private set
+
+    fun openProject(current: Course, scene: JSONObject) {
+        if (course !== current || busy || project != null) return
+        stopChat()
+        val session = ProjectSession(current, scene, repo, viewModelScope) {
+            if (current === course) {
+                clearUnauthorizedState(current.server)
+                notice = "项目访问已被拒绝，请重新连接服务"
+            }
+        }
+        project = session
+        session.open()
+    }
+
+    fun closeProject() {
+        project?.stop()
+        project = null
+    }
+
     fun close() {
+        studyCopy = null
+        showExport = false
+        savedExport = null
+        closeProject()
         stopChat()
         course = null
     }
 
     fun goTo(index: Int) {
+        if (project != null) return
         val current = course ?: return
         if (index > current.scenes.lastIndex && current.finished && current.scenes.isNotEmpty()) {
             completed = true
@@ -399,6 +901,40 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    var studyCopy by mutableStateOf<StudyCopy?>(null)
+        private set
+
+    fun dismissStudy() { studyCopy = null }
+
+    fun previewStudy() = work {
+        val current = course ?: return@work
+        val copy = repo.readStudy(current)
+        if (current === course && tab == "笔记") studyCopy = copy
+    }
+
+    fun transferStudy(upload: Boolean) = work {
+        val current = course ?: return@work
+        val copy = studyCopy ?: return@work
+        dismissStudy()
+        if (upload) {
+            val scene = current.scenes[page].getString("id")
+            try {
+                repo.uploadStudy(current, copy, scene, notes)
+                notice = "笔记和学习位置已上传"
+            } catch (e: ApiException) {
+                if (e.status !in listOf(409, 500)) throw e
+                notice = "未确认写入，请重新读取并核对版本"
+            }
+        } else {
+            check(copy.seq != null && current.learningScope == repo.learningScope(current.server))
+            val index = current.scenes.indexOfFirst { it.str("id") == copy.scene }
+            check(index >= 0) { "对应场景已被删除，本机记录保持不变" }
+            editNotes(copy.notes)
+            goTo(index)
+            notice = "已恢复笔记和学习位置"
+        }
+    }
+
     fun editNotes(value: String) {
         notes = value
         course?.let { repo.saveNotes(it, value) }
@@ -410,7 +946,7 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun quizAttempt(course: Course, sceneId: String): QuizAttempt =
-        quizAttempts.getOrPut(Triple(course.server, course.id, sceneId)) {
+        quizAttempts.getOrPut(Triple(course.learningScope, course.id, repo.quizVersion(course, sceneId))) {
             QuizAttempt(repo.quiz(course, sceneId))
         }
 
@@ -433,7 +969,7 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
         val attempt = quizAttempt(course, sceneId)
         if (attempt.submitting || attempt.results != null || !attempt.allAnswered(questions)) return
         val answers = attempt.answers
-        val endpoint = course.server.ifBlank { server }
+        val endpoint = if (course.archive != null) "" else course.server.ifBlank { server }
         attempt.submitting = true
         attempt.grading = viewModelScope.launch {
             try {
@@ -441,7 +977,8 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
                     val key = quizQuestionId(question, index)
                     val points = question.optInt("points", 1).coerceAtLeast(1)
                     val grade = if (question.str("type") == "short_answer") {
-                        if (endpoint.isBlank()) Grade(null, "连接服务后可进行 AI 评分")
+                        if (course.archive != null) Grade(null, "本机课程请参考解析自评")
+                        else if (endpoint.isBlank()) Grade(null, "连接服务后可进行 AI 评分")
                         else try {
                             repo.grade(endpoint, question, answers.str(key))
                         } catch (e: CancellationException) {
@@ -468,15 +1005,56 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun confirmFolder(name: String = "", destination: String? = null) = work {
+        val action = folderDialog ?: return@work
+        val base = server
+        folderError = ""
+        try {
+            librarySync.withLock {
+                if (folderDialog !== action || server != base) return@work
+                when (action) {
+                    is FolderDialog.Edit -> repo.saveFolder(base, action.folder?.id, name)
+                    is FolderDialog.Delete -> repo.ungroupFolder(base, action.folder.id)
+                    is FolderDialog.Move -> repo.moveCourse(base, action.card.id, destination)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is ApiException && e.status in listOf(401, 403)) {
+                clearUnauthorizedState(base)
+                throw e
+            }
+            folderError = errorMessage(e)
+            return@work
+        }
+        // Never repeat a successful write if the following refresh fails.
+        showFolderDialog(null)
+        try {
+            syncLibrary(base)
+            notice = when (action) {
+                is FolderDialog.Edit -> "文件夹已保存"
+                is FolderDialog.Delete -> "文件夹已删除，课程已保留"
+                is FolderDialog.Move -> "课程已移动"
+            }
+        } catch (e: IOException) {
+            notice = "操作已保存，请刷新课程列表。${errorMessage(e)}"
+        }
+    }
+
     fun rename(id: String, name: String) = work {
         repo.rename(server, id, name)
         syncLibrary(server)
     }
 
-    fun delete(id: String) = work {
-        quizAttempts.keys.filter { it.first == server && it.second == id }.forEach { key ->
+    private fun clearAttempts(base: String, id: String) {
+        quizAttempts.keys.filter { it.first == repo.learningScope(base) && it.second == id }.forEach { key ->
             quizAttempts.remove(key)?.grading?.cancel()
         }
+    }
+
+    fun delete(id: String) = work {
+        clearAttempts(server, id)
         repo.delete(server, id)
         cards = cards.filterNot { it.id == id }
         syncLibrary(server)
@@ -509,6 +1087,10 @@ internal class ClassroomViewModel(app: Application) : AndroidViewModel(app) {
 
     fun ask(value: String = draft, discussion: Boolean = false, trigger: JSONObject? = null) {
         val current = course ?: return
+        if (current.archive != null) {
+            notice = "本机课堂包不发送在线讨论请求"
+            return
+        }
         val text = value.trim()
         if (text.isBlank() || asking) return
         val endpoint = current.server.ifBlank { server }

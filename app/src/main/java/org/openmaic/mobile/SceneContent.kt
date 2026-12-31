@@ -72,7 +72,7 @@ internal fun SceneContent(scene: JSONObject, course: Course, repo: CourseReposit
                     if (address != null) OutlinedButton({
                         try { context.startActivity(Intent(Intent.ACTION_VIEW, address.toUri())) }
                         catch (_: android.content.ActivityNotFoundException) { onNotice("设备上没有可打开此页面的应用") }
-                    }) { Text("打开互动页面") }
+                    }) { Text(uiText(R.string.ui_open_activity)) }
                 }
             }
         } else if (canvas != null) {
@@ -182,6 +182,12 @@ private fun SceneWeb(html: String, course: Course, repo: CourseRepository, modif
                             }
                             return try {
                                 when {
+                                    course.archive != null && uri.pathSegments.firstOrNull() == "__clip" -> {
+                                        val path = uri.pathSegments.drop(1).joinToString("/")
+                                        val mime = course.clipTypes[path] ?: return deniedResponse()
+                                        clipResponse(archiveMedia(course.archive, path), mime,
+                                            request.requestHeaders.entries.firstOrNull { it.key.equals("Range", true) }?.value)
+                                    }
                                     course.guide && uri.pathSegments.firstOrNull() == "guide-course" -> {
                                         val path = uri.pathSegments.joinToString("/")
                                         WebResourceResponse(resourceType(path), null, context.assets.open(path))
@@ -293,7 +299,7 @@ private fun widgetPage(html: String): String {
 private fun safeColor(value: String, fallback: String = "#20243a"): String =
     value.takeIf { it.matches(Regex("#[0-9A-Fa-f]{3,8}|[a-zA-Z]{1,18}|rgba?\\([0-9., %]+\\)")) } ?: fallback
 
-private class SlideMarkup(private val course: Course) {
+internal class SlideMarkup(private val course: Course) {
     private var width = 1000.0
     private var height = 562.5
 
@@ -420,6 +426,13 @@ private class SlideMarkup(private val course: Course) {
 
     private fun asset(raw: String, mime: String = ""): String {
         if (raw.isBlank()) return ""
+        if (mime.startsWith("audio/") || mime.startsWith("video/")) {
+            val kind = mime.substringBefore('/')
+            if (raw.startsWith("data:$kind/") && raw.substringAfter("data:").substringBefore(";base64,") in clipFormats)
+                return escaped(raw)
+            if (course.archive != null && course.clipTypes[raw]?.startsWith("$kind/") == true)
+                return escaped("$CONTENT_ORIGIN/__clip/" + raw.split('/').joinToString("/") { Uri.encode(it) })
+        }
         if (raw.startsWith("data:image/") && !raw.startsWith("data:image/svg")) return escaped(raw)
         if (course.guide && raw.startsWith("/guide-course/") && ".." !in raw) return escaped("$CONTENT_ORIGIN$raw")
         if (course.server.isBlank()) return ""
